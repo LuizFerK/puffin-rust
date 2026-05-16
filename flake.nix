@@ -72,6 +72,9 @@
           openssl
           zlib
           libgit2
+
+          # PostgreSQL LSP — provides `postgres_lsp` or `postgrestools` binary
+          postgres-language-server
         ];
       in
       {

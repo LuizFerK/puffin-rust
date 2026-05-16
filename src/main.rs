@@ -4,9 +4,20 @@ use std::sync::Arc;
 
 mod assets;
 mod components;
+mod db;
+mod lsp;
+mod models;
 mod pages;
+mod pg;
 
-use pages::{Page, console::ConsolePage};
+use pages::{
+    Page,
+    collection::CollectionPage,
+    connections::{ConnectionsEvent, ConnectionsPage},
+    console::{ConsoleEvent, ConsolePage},
+    history::{HistoryEvent, HistoryPage},
+    settings::SettingsPage,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -28,18 +39,94 @@ pub struct PuffinApp {
     sidebar_collapsed: bool,
     sidebar_toggle_count: u32,
     console: Entity<ConsolePage>,
+    connections: Entity<ConnectionsPage>,
+    collection: Entity<CollectionPage>,
+    history: Entity<HistoryPage>,
+    settings: Entity<SettingsPage>,
 }
 
 impl PuffinApp {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(db: db::Db, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+
+        let console = cx.new(|cx| ConsolePage::new(db.clone(), window, cx));
+        let connections = cx.new(|cx| ConnectionsPage::new(db.clone(), window, cx));
+        let collection = cx.new(|cx| CollectionPage::new(db.clone(), window, cx));
+        let history = cx.new(|cx| HistoryPage::new(db.clone(), window, cx));
+        let settings = cx.new(|cx| SettingsPage::new(db.clone(), window, cx));
+
+        // When active connection changes, propagate to console
+        cx.subscribe(&connections, {
+            let console = console.clone();
+            move |_this, _, evt: &ConnectionsEvent, cx| {
+                let ConnectionsEvent::ActiveConnectionChanged(conn) = evt;
+                console.update(cx, |c, cx| c.set_active_connection(conn.clone(), cx));
+            }
+        })
+        .detach();
+
+        // When a query runs, reload history
+        cx.subscribe(&console, {
+            let history = history.clone();
+            let collection = collection.clone();
+            move |_this, _, evt: &ConsoleEvent, cx| match evt {
+                ConsoleEvent::QueryExecuted => {
+                    history.update(cx, |h, cx| h.reload(cx));
+                }
+                ConsoleEvent::SaveToCollection { name, sql } => {
+                    collection.update(cx, |c, cx| c.add_entry(name.clone(), sql.clone(), cx));
+                }
+            }
+        })
+        .detach();
+
+        // Copy from collection to console
+        cx.subscribe(&collection, {
+            let console = console.clone();
+            move |this, _, evt: &pages::collection::CollectionEvent, cx| {
+                let pages::collection::CollectionEvent::CopyToConsole(sql) = evt;
+                console.update(cx, |c, _| c.set_pending_text(sql.clone()));
+                this.active_page = Page::Console;
+                cx.notify();
+            }
+        })
+        .detach();
+
+        // Copy from history to console
+        cx.subscribe(&history, {
+            let console = console.clone();
+            move |this, _, evt: &HistoryEvent, cx| {
+                let HistoryEvent::CopyToConsole(sql) = evt;
+                console.update(cx, |c, _| c.set_pending_text(sql.clone()));
+                this.active_page = Page::Console;
+                cx.notify();
+            }
+        })
+        .detach();
+
+        // When settings change, propagate to console and history
+        cx.subscribe(&settings, {
+            let console = console.clone();
+            let history = history.clone();
+            move |_this, _, evt: &pages::settings::SettingsEvent, cx| {
+                let pages::settings::SettingsEvent::SettingsChanged(s) = evt;
+                console.update(cx, |c, _| c.update_settings(s.clone()));
+                history.update(cx, |h, cx| h.update_settings(s.clone(), cx));
+            }
+        })
+        .detach();
+
         Self {
             focus_handle,
             active_page: Page::Console,
             sidebar_collapsed: false,
             sidebar_toggle_count: 0,
-            console: cx.new(|cx| ConsolePage::new(window, cx)),
+            console,
+            connections,
+            collection,
+            history,
+            settings,
         }
     }
 
@@ -59,7 +146,6 @@ impl Render for PuffinApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.active_page;
         let collapsed = self.sidebar_collapsed;
-        let console_view = self.console.clone();
 
         h_flex()
             .id("app-root")
@@ -86,8 +172,11 @@ impl Render for PuffinApp {
                     .min_w_0()
                     .overflow_hidden()
                     .child(match active {
-                        Page::Console => console_view.into_any_element(),
-                        _ => pages::render_page(active, cx).into_any_element(),
+                        Page::Console => self.console.clone().into_any_element(),
+                        Page::Connections => self.connections.clone().into_any_element(),
+                        Page::Collection => self.collection.clone().into_any_element(),
+                        Page::History => self.history.clone().into_any_element(),
+                        Page::Settings => self.settings.clone().into_any_element(),
                     }),
             )
     }
@@ -162,12 +251,12 @@ fn apply_puffin_theme(cx: &mut App) {
     t.colors.list_even = transparent;
     t.colors.list_head = bg2;
 
-    t.table = bg;
+    t.table = transparent;
     t.table_hover = surface;
     t.table_active = emerald_dim;
     t.table_active_border = emerald;
     t.table_even = transparent;
-    t.table_head = bg2;
+    t.table_head = transparent;
     t.table_head_foreground = fg_dim;
     t.table_row_border = surface;
 
@@ -200,6 +289,14 @@ fn apply_puffin_theme(cx: &mut App) {
 }
 
 fn main() {
+    let db_path = dirs::data_local_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("puffin")
+        .join("puffin.db");
+
+    let db = db::open(&db_path).expect("Failed to open SQLite database");
+    db::migrate(&db).expect("Failed to run database migrations");
+
     gpui_platform::application()
         .with_assets(assets::Assets)
         .run(move |cx| {
@@ -214,6 +311,8 @@ fn main() {
                 KeyBinding::new("ctrl-shift-c", NavCollection, None),
                 KeyBinding::new("ctrl-shift-x", NavHistory, None),
                 KeyBinding::new("ctrl-shift-s", NavSettings, None),
+                KeyBinding::new("ctrl-enter", pages::console::RunQuery, None),
+                KeyBinding::new("ctrl-shift-f", pages::console::FormatSql, None),
             ]);
 
             let window_options = WindowOptions {
@@ -227,9 +326,10 @@ fn main() {
                 ..Default::default()
             };
 
+            let db = db.clone();
             cx.spawn(async move |cx| {
                 cx.open_window(window_options, |window, cx| {
-                    let view = cx.new(|cx| PuffinApp::new(window, cx));
+                    let view = cx.new(|cx| PuffinApp::new(db, window, cx));
                     cx.new(|cx| Root::new(view, window, cx))
                 })
                 .expect("Failed to open window");
