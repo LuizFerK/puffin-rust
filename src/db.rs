@@ -215,6 +215,39 @@ pub fn save_settings(db: &Db, s: &AppSettings) -> Result<()> {
     Ok(())
 }
 
+// ── Workspace ─────────────────────────────────────────────────────────────────
+
+pub fn save_workspace(db: &Db, active_connection_id: Option<i64>, console_sql: &str) -> Result<()> {
+    let conn = db.lock().unwrap();
+    let id_str = active_connection_id.map(|id| id.to_string()).unwrap_or_default();
+    conn.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES('workspace_connection_id', ?1)",
+        params![id_str],
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES('workspace_console_sql', ?1)",
+        params![console_sql],
+    )?;
+    Ok(())
+}
+
+pub fn load_workspace(db: &Db) -> Result<(Option<i64>, String)> {
+    let conn = db.lock().unwrap();
+    let get = |key: &str| -> Option<String> {
+        conn.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+    };
+    let conn_id = get("workspace_connection_id")
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<i64>().ok());
+    let sql = get("workspace_console_sql").unwrap_or_default();
+    Ok((conn_id, sql))
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

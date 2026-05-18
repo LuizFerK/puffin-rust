@@ -1,6 +1,7 @@
 use gpui::*;
 use gpui_component::{Root, Theme, ThemeMode, h_flex};
 use std::sync::Arc;
+use std::time::Duration;
 
 mod assets;
 mod components;
@@ -43,6 +44,8 @@ pub struct PuffinApp {
     collection: Entity<CollectionPage>,
     history: Entity<HistoryPage>,
     settings: Entity<SettingsPage>,
+    // Holds the pending debounced workspace-save task; replaced on every console change.
+    save_task: Option<Task<()>>,
 }
 
 impl PuffinApp {
@@ -56,12 +59,43 @@ impl PuffinApp {
         let history = cx.new(|cx| HistoryPage::new(db.clone(), window, cx));
         let settings = cx.new(|cx| SettingsPage::new(db.clone(), window, cx));
 
-        // When active connection changes, propagate to console
+        // When active connection changes, propagate to console and persist immediately
         cx.subscribe(&connections, {
             let console = console.clone();
+            let db = db.clone();
             move |_this, _, evt: &ConnectionsEvent, cx| {
                 let ConnectionsEvent::ActiveConnectionChanged(conn) = evt;
                 console.update(cx, |c, cx| c.set_active_connection(conn.clone(), cx));
+
+                let active_id = conn.as_ref().map(|c| c.id);
+                let db = db.clone();
+                let editor = console.read(cx).editor_state.clone();
+                let sql = editor.read(cx).value().to_string();
+                cx.background_executor()
+                    .spawn(async move { db::save_workspace(&db, active_id, &sql).ok() })
+                    .detach();
+            }
+        })
+        .detach();
+
+        // Debounced save of console SQL on every keystroke (1 s after last change)
+        // We observe the InputState directly because ConsolePage doesn't re-notify on typing.
+        let editor_state = console.read(cx).editor_state.clone();
+        cx.observe(&editor_state, {
+            let connections = connections.clone();
+            let db = db.clone();
+            move |this, editor_entity, cx| {
+                let db = db.clone();
+                let active_id = connections.read(cx).active_id;
+                let sql = editor_entity.read(cx).value().to_string();
+                let executor = cx.background_executor().clone();
+                this.save_task = Some(executor.spawn({
+                    let executor = executor.clone();
+                    async move {
+                        executor.timer(Duration::from_secs(1)).await;
+                        db::save_workspace(&db, active_id, &sql).ok();
+                    }
+                }));
             }
         })
         .detach();
@@ -117,6 +151,31 @@ impl PuffinApp {
         })
         .detach();
 
+        // Restore last workspace (console SQL + active connection)
+        let (saved_conn_id, saved_sql) = db::load_workspace(&db).unwrap_or_default();
+        if !saved_sql.is_empty() {
+            console.update(cx, |p, _| p.set_pending_text(saved_sql));
+        }
+        if let Some(id) = saved_conn_id {
+            let saved_conn = connections.read(cx).connections.iter().find(|c| c.id == id).cloned();
+            if let Some(conn) = saved_conn {
+                connections.update(cx, |p, _| p.active_id = Some(id));
+                console.update(cx, |p, cx| p.set_active_connection(Some(conn), cx));
+            }
+        }
+
+        // Save workspace state on quit (fallback for changes within the last debounce window)
+        cx.on_app_quit(|this, cx| {
+            let db = this.connections.read(cx).db.clone();
+            let active_id = this.connections.read(cx).active_id;
+            let editor = this.console.read(cx).editor_state.clone();
+            let sql = editor.read(cx).value().to_string();
+            async move {
+                db::save_workspace(&db, active_id, &sql).ok();
+            }
+        })
+        .detach();
+
         Self {
             focus_handle,
             active_page: Page::Console,
@@ -127,6 +186,7 @@ impl PuffinApp {
             collection,
             history,
             settings,
+            save_task: None,
         }
     }
 

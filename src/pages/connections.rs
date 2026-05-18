@@ -1,11 +1,10 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::{
-    ActiveTheme, IconName, StyledExt,
+    IconName, Sizable, StyledExt,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
     input::InputState,
-    *,
 };
 
 use crate::{
@@ -30,20 +29,20 @@ pub struct ConnectionFormState {
 impl ConnectionFormState {
     pub fn new(window: &mut Window, cx: &mut App) -> Self {
         Self {
-            name:     cx.new(|cx| InputState::new(window, cx).placeholder("My Database")),
-            grp:      cx.new(|cx| InputState::new(window, cx).placeholder("Group (optional)")),
-            host:     cx.new(|cx| InputState::new(window, cx).default_value("localhost")),
+            name:     cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Production")),
+            grp:      cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Capybara")),
+            host:     cx.new(|cx| InputState::new(window, cx).placeholder("localhost or domain")),
             port:     cx.new(|cx| InputState::new(window, cx).default_value("5432")),
             database: cx.new(|cx| InputState::new(window, cx).placeholder("postgres")),
-            username: cx.new(|cx| InputState::new(window, cx).placeholder("postgres")),
-            password: cx.new(|cx| InputState::new(window, cx).placeholder("password").masked(true)),
+            username: cx.new(|cx| InputState::new(window, cx).placeholder("admin")),
+            password: cx.new(|cx| InputState::new(window, cx).placeholder("••••••••").masked(true)),
         }
     }
 
     pub fn reset(&self, window: &mut Window, cx: &mut Context<ConnectionsPage>) {
         self.name.update(cx, |s, cx| s.set_value("", window, cx));
         self.grp.update(cx, |s, cx| s.set_value("", window, cx));
-        self.host.update(cx, |s, cx| s.set_value("localhost", window, cx));
+        self.host.update(cx, |s, cx| s.set_value("", window, cx));
         self.port.update(cx, |s, cx| s.set_value("5432", window, cx));
         self.database.update(cx, |s, cx| s.set_value("", window, cx));
         self.username.update(cx, |s, cx| s.set_value("", window, cx));
@@ -131,6 +130,21 @@ impl ConnectionsPage {
     }
 }
 
+/// Groups connections by their `grp` field, preserving first-seen order.
+/// Returns (group_name, [(global_index, &Connection)]) pairs.
+fn grouped_connections(connections: &[Connection]) -> Vec<(String, Vec<(usize, &Connection)>)> {
+    let mut groups: Vec<(String, Vec<(usize, &Connection)>)> = Vec::new();
+    for (idx, conn) in connections.iter().enumerate() {
+        let group = if conn.grp.is_empty() { "Ungrouped".to_string() } else { conn.grp.clone() };
+        if let Some(entry) = groups.iter_mut().find(|(g, _)| g == &group) {
+            entry.1.push((idx, conn));
+        } else {
+            groups.push((group, vec![(idx, conn)]));
+        }
+    }
+    groups
+}
+
 impl Render for ConnectionsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let show_form = self.show_form;
@@ -141,64 +155,127 @@ impl Render for ConnectionsPage {
         let f_db   = self.form.database.clone();
         let f_user = self.form.username.clone();
         let f_pass = self.form.password.clone();
+        let active_id = self.active_id;
 
-        let connection_items: Vec<_> = self
-            .connections
-            .iter()
-            .map(|conn| connection_card(conn, Some(conn.id) == self.active_id, cx))
-            .collect();
-
+        let groups = grouped_connections(&self.connections);
         let is_empty = self.connections.is_empty();
 
-        v_flex()
+        let fg = hsla(0.611, 0.140, 0.930, 1.0);
+        let fg_dim = hsla(0.597, 0.160, 0.350, 1.0);
+        let muted_fg = hsla(0.606, 0.110, 0.650, 1.0);
+        let border = hsla(0.603, 0.330, 0.170, 0.85);
+
+        div()
+            .id("connections-page")
             .size_full()
+            .overflow_y_scroll()
             .child(
-                h_flex()
-                    .px_6()
-                    .py_4()
-                    .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
+                v_flex()
+                    .max_w(px(720.))
+                    .mx_auto()
+                    .px_8()
+                    .py_8()
+                    .gap_6()
+                    // Page header
                     .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(cx.theme().foreground)
-                            .child("Connections"),
+                        h_flex()
+                            .justify_between()
+                            .items_start()
+                            .child(
+                                v_flex()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_xl()
+                                            .font_semibold()
+                                            .text_color(fg)
+                                            .child("Database Connections"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(muted_fg)
+                                            .child("Manage your PostgreSQL connections"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .when(!show_form, |el| {
+                                        el.child(
+                                            Button::new("btn-new-conn")
+                                                .primary()
+                                                .small()
+                                                .icon(IconName::Plus)
+                                                .label("New Connection")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.show_form = true;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .when(show_form, |el| {
+                                        el.child(
+                                            Button::new("btn-cancel-conn")
+                                                .ghost()
+                                                .small()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.show_form = false;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            ),
                     )
-                    .child(
-                        Button::new("btn-new-conn")
-                            .primary()
-                            .small()
-                            .icon(IconName::Plus)
-                            .label("New Connection")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_form = !this.show_form;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .id("connections-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .child(
-                        v_flex()
-                            .p_4()
-                            .gap_2()
-                            .when(show_form, |el| {
-                                el.child(connection_form(
-                                    f_name, f_grp, f_host, f_port, f_db, f_user, f_pass, cx,
-                                ))
-                            })
-                            .children(connection_items)
-                            .when(is_empty && !show_form, |el| {
-                                el.child(connections_empty_state(cx))
-                            }),
-                    ),
+                    // New connection form
+                    .when(show_form, |el| {
+                        el.child(connection_form(
+                            f_name, f_grp, f_host, f_port, f_db, f_user, f_pass, cx,
+                        ))
+                    })
+                    // Connection groups
+                    .when(!is_empty, |el| {
+                        el.children(groups.into_iter().map(|(group_name, conns)| {
+                            let count = conns.len();
+                            v_flex()
+                                .gap_3()
+                                // Group header
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_4()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(fg_dim)
+                                                .child(group_name.to_uppercase()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .h(px(1.))
+                                                .bg(border),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted_fg)
+                                                .font_semibold()
+                                                .child(count.to_string()),
+                                        ),
+                                )
+                                // Connection cards
+                                .children(conns.into_iter().map(|(idx, conn)| {
+                                    connection_card(conn, Some(conn.id) == active_id, idx, cx)
+                                }))
+                        }))
+                    })
+                    // Empty state
+                    .when(is_empty && !show_form, |el| {
+                        el.child(connections_empty_state(cx))
+                    }),
             )
     }
 }
